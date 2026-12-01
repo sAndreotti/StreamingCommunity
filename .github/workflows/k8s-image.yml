@@ -1,11 +1,15 @@
 name: k8s image
 
 # Fork-only: rebuilds the rootless image on top of the latest upstream release.
-# The patch lives on the "k8s" branch (the fork's default branch, so the schedule runs);
-# the rebase happens only inside the job, nothing is pushed back.
+# The patch lives on the "k8s" branch (the fork's default branch, so the schedule runs): its commits
+# (everything not in upstream/main) are replayed onto the newest vX.Y.Z tag, only inside the job.
+# A new image is pushed when the release or the patch changes: the marker tag src-<release>-<patch sha>
+# records what was built, and v<release>-k8s is (re)pointed at it (Renovate follows the digest).
 on:
     schedule:
         - cron: '0 5 * * *'
+    push:
+        branches: [k8s]
     workflow_dispatch:
 
 permissions:
@@ -21,14 +25,20 @@ jobs:
                   ref: k8s
                   fetch-depth: 0
 
-            - name: Rebase the patch onto upstream
+            - name: Replay the patch onto the latest upstream release
               run: |
                   git config user.name ci && git config user.email ci@localhost
                   git remote add upstream https://github.com/AstraeLabs/VibraVid.git
-                  git fetch upstream main
-                  git rebase upstream/main
-                  VER=$(grep -oP '__version__ = "\K[^"]+' VibraVid/utils/upload/version.py)
-                  echo "TAG=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vibravid:v${VER}-k8s" >> "$GITHUB_ENV"
+                  git fetch --tags upstream main
+                  RELEASE=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)
+                  PATCH=$(git rev-parse --short=12 HEAD)
+                  git rebase --onto "$RELEASE" upstream/main
+                  IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vibravid"
+                  {
+                      echo "TAG=$IMAGE:${RELEASE}-k8s"
+                      echo "MARKER=$IMAGE:src-${RELEASE}-${PATCH}"
+                  } >> "$GITHUB_ENV"
+                  echo "Building $RELEASE + patch $PATCH"
 
             - uses: docker/setup-buildx-action@v4
 
@@ -38,11 +48,11 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
-            - name: Skip if already published
+            - name: Skip if this release + patch was already built
               id: check
               run: |
-                  if docker buildx imagetools inspect "$TAG" >/dev/null 2>&1; then
-                      echo "$TAG already exists"
+                  if docker buildx imagetools inspect "$MARKER" >/dev/null 2>&1; then
+                      echo "$MARKER already exists"
                       echo "skip=1" >> "$GITHUB_OUTPUT"
                   fi
 
@@ -53,4 +63,6 @@ jobs:
                   file: dockerfile
                   platforms: linux/amd64
                   push: true
-                  tags: ${{ env.TAG }}
+                  tags: |
+                      ${{ env.TAG }}
+                      ${{ env.MARKER }}

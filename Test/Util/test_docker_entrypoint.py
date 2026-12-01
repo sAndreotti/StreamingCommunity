@@ -99,3 +99,32 @@ def test_telegram_root_start_uses_gosu(tmp_path):
     script = ENTRYPOINT.with_name("telegram-entrypoint.sh")
     _run_entrypoint(tmp_path, {}, script=script)
     assert _run_entrypoint.commands[-1] == "gosu appuser python docker/telegram_bot/bot.py"
+
+
+def _conf_dirs(tmp_path):
+    defaults = tmp_path / "defaults"
+    (defaults / "themes").mkdir(parents=True)
+    (defaults / "config.toml").write_text("default config")
+    (defaults / "login.toml").write_text("default login")
+    (defaults / "themes" / "x.css").write_text("css")
+    conf = tmp_path / "conf"
+    (conf / "lost+found").mkdir(parents=True)
+    (conf / "config.toml").write_text("user config")
+    return defaults, conf, {"VIBRAVID_CONF_DIR": conf.as_posix(), "VIBRAVID_CONF_DEFAULTS": defaults.as_posix()}
+
+
+def test_seeding_fills_missing_files_despite_lost_found(tmp_path):
+    _, conf, env = _conf_dirs(tmp_path)
+    _, stdout = _run_entrypoint(tmp_path, {"FAKE_EUID": "1000", **env})
+    assert (conf / "config.toml").read_text() == "user config"  # never overwritten
+    assert (conf / "login.toml").read_text() == "default login"
+    assert (conf / "themes" / "x.css").read_text() == "css"
+    assert "seeding" in stdout and "config.toml" not in stdout.split("seeding", 1)[1].split("\n", 1)[0]
+    assert not any(c.startswith("chown") for c in _run_entrypoint.commands)
+
+
+def test_seeding_as_root_chowns_only_new_entries(tmp_path):
+    _, conf, env = _conf_dirs(tmp_path)
+    _run_entrypoint(tmp_path, env)
+    chowned = [c for c in _run_entrypoint.commands if c.startswith("chown -R") and conf.as_posix() in c]
+    assert sorted(chowned) == sorted(f"chown -R appuser:appuser {conf.as_posix()}/{n}" for n in ("login.toml", "themes"))

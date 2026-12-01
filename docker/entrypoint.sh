@@ -61,14 +61,21 @@ else
     chown appuser:appuser /app/tmp 2>/dev/null || true
 fi
 
-# ── 2. First-run Conf seeding ─────────────────────────────────────────────────
-if [ -z "$(ls -A /app/Conf 2>/dev/null)" ]; then
-    echo "VibraVid: seeding /app/Conf from image defaults..."
-    cp -r /app/Conf.defaults/. /app/Conf/
+# ── 2. Conf seeding ───────────────────────────────────────────────────────────
+# Copy each default that is missing, never overwrite: a fresh volume is rarely empty
+# (ext4 puts lost+found on a new Kubernetes PVC), and a partial Conf still gets the rest.
+CONF_DIR="${VIBRAVID_CONF_DIR:-/app/Conf}"
+CONF_DEFAULTS="${VIBRAVID_CONF_DEFAULTS:-/app/Conf.defaults}"
+for src in "$CONF_DEFAULTS"/* "$CONF_DEFAULTS"/.[!.]*; do
+    [ -e "$src" ] || continue
+    name=$(basename "$src")
+    [ -e "$CONF_DIR/$name" ] && continue
+    echo "VibraVid: seeding $CONF_DIR/$name from image defaults"
+    cp -r "$src" "$CONF_DIR/$name"
     if [ -n "$AS_APP" ]; then
-        chown -R appuser:appuser /app/Conf
+        chown -R appuser:appuser "$CONF_DIR/$name"
     fi
-fi
+done
 
 # ── 2a. Pre-fetch lazily-downloaded binaries (velora, flux) ──────────────────
 $AS_APP python -c "
