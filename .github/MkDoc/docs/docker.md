@@ -143,6 +143,55 @@ By default the GUI has no login and listens on every interface, so anyone who ca
 3. **Leave provider upload disabled**: uploading a service ZIP, refreshing `imp_service` git sources and editing `[HOOKS]`/`imp_service` run code on the server, so they need `VIBRAVID_ALLOW_SERVICE_UPLOAD=1`.
 4. **Keep `docker.sock` unmounted** unless you want the one-click updater.
 
+## Rootless / Kubernetes
+
+The image starts as root so the entrypoint can apply `PUID`/`PGID` and fix volume ownership, then drops to `appuser` (uid 1000) with `gosu`. When the container is already started as a non-root user (Kubernetes `runAsUser`, `docker run --user 1000:1000`) the entrypoint skips every privileged step and runs migrations and the server directly as that user. `PUID`/`PGID` are ignored in that mode: choose the user with the security context instead, and make the volumes writable with `fsGroup`.
+
+```yaml
+securityContext:            # pod
+  runAsUser: 1000
+  runAsGroup: 1000
+  runAsNonRoot: true
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+containers:
+  - name: vibravid
+    image: ghcr.io/astraelabs/vibravid:<version>   # pin a release, not latest
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: { drop: ["ALL"] }
+    env:
+      - { name: VIBRAVID_TEMP_DIR, value: /app/tmp }
+      - { name: DJANGO_DB_DIR, value: /app/data }
+      - { name: ALLOWED_HOSTS, value: vibravid.example.lan }
+      - { name: CSRF_TRUSTED_ORIGINS, value: https://vibravid.example.lan }
+      - { name: USE_X_FORWARDED_HOST, value: "true" }
+      - { name: SECURE_PROXY_SSL_HEADER_ENABLED, value: "true" }
+    livenessProbe:  { httpGet: { path: /healthz, port: 8000 } }
+    readinessProbe: { httpGet: { path: /healthz, port: 8000 } }
+    resources:
+      limits: { memory: 2Gi }   # muxing/decrypting a title needs well over 512Mi
+```
+
+`/healthz` answers `200 {"status": "ok"}` without a login and whatever `Host` header the probe sends, so it works with `VIBRAVID_USERNAME`/`VIBRAVID_PASSWORD` set and with a strict `ALLOWED_HOSTS`.
+
+With `readOnlyRootFilesystem: true` every path the app writes must be a volume:
+
+| Path | Content | Volume |
+| --- | --- | --- |
+| `/app/Conf` | `config.toml`, login, domains, themes (seeded from the image when empty) | persistent |
+| `/app/data` | SQLite database | persistent |
+| `/app/Video` | finished downloads | media library |
+| `/app/tmp` | segments and merge/decrypt scratch (about 2x one title) | `emptyDir` on fast disk, or persistent to resume downloads |
+| `/app/.cache` | logs, ARR logs, fonts, covers, service vaults | `emptyDir`, or persistent to keep logs and vaults |
+| `/home/appuser/.local/bin/binary` | velora/flux, downloaded at start | `emptyDir` (or set `VIBRAVID_BINARY_DIR`) |
+| `/tmp` | short-lived temp files (ffmpeg chapters, covers, pipes) | `emptyDir` |
+
+The in-app **Update now** button does not apply here: never mount the Docker socket in a cluster, update by changing the image tag. Uploading services from the GUI writes into the image's code directory, so it does not work with a read-only root filesystem either.
+
+The Telegram sidecar follows the same rules: start it non-root with `/app/tgstate` (`STATE_DIR`) on a writable volume and `/app/Conf` mounted read-only.
+
 ## Updating (Docker)
 
 When a new version is released, VibraVid shows an **update banner** in the web UI. Click **Update now** to update in place.

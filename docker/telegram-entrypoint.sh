@@ -1,6 +1,12 @@
 #!/bin/sh
 set -e
 
+# Already non-root (Kubernetes runAsUser, `docker run --user`): no remapping, no chown, no gosu.
+if [ "$(id -u)" != "0" ]; then
+    mkdir -p /app/tgstate 2>/dev/null || true
+    exec python docker/telegram_bot/bot.py
+fi
+
 CURRENT_UID=$(id -u appuser)
 CURRENT_GID=$(id -g appuser)
 

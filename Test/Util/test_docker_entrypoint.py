@@ -12,17 +12,19 @@ SH = shutil.which("bash") or shutil.which("sh")
 pytestmark = pytest.mark.skipif(SH is None, reason="no POSIX shell available")
 
 STUBS = {
-    "id": 'if [ "$1" = "-u" ]; then echo 1000; else echo 1000; fi',
+    # `id -u` alone is the current user (FAKE_EUID, root by default); `id -u appuser` is the image's appuser.
+    "id": 'if [ "$1" = "-u" ] && [ -z "$2" ]; then echo "${FAKE_EUID:-0}"; else echo 1000; fi',
     "ls": "echo seeded",
     "mkdir": "exit 0",
-    "usermod": "exit 0",
-    "groupmod": "exit 0",
-    "gosu": "exit 0",
-    "chown": 'echo "$@" >> "$CALLS_FILE"',
+    "usermod": 'echo "usermod $@" >> "$CMDS_FILE"',
+    "groupmod": 'echo "groupmod $@" >> "$CMDS_FILE"',
+    "gosu": 'echo "gosu $@" >> "$CMDS_FILE"',
+    "python": 'echo "python $@" >> "$CMDS_FILE"',
+    "chown": 'echo "$@" >> "$CALLS_FILE"; echo "chown $@" >> "$CMDS_FILE"',
 }
 
 
-def _run_entrypoint(tmp_path, env_extra):
+def _run_entrypoint(tmp_path, env_extra, script=ENTRYPOINT):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, body in STUBS.items():
@@ -32,13 +34,16 @@ def _run_entrypoint(tmp_path, env_extra):
 
     calls = tmp_path / "chown_calls.txt"
     calls.write_text("")
+    cmds = tmp_path / "cmds.txt"
+    cmds.write_text("")
     env = {k: v for k, v in os.environ.items() if k not in ("PUID", "PGID", "SKIP_MEDIA_CHOWN")}
-    env.update({"PATH": f"{bin_dir.as_posix()}{os.pathsep}{env['PATH']}", "CALLS_FILE": calls.as_posix()})
+    env.update({"PATH": f"{bin_dir.as_posix()}{os.pathsep}{env['PATH']}", "CALLS_FILE": calls.as_posix(), "CMDS_FILE": cmds.as_posix()})
     env.update(env_extra)
 
-    result = subprocess.run([SH, ENTRYPOINT.as_posix()], env=env, capture_output=True, text=True, timeout=30)
+    result = subprocess.run([SH, script.as_posix()], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     recursive = [line for line in calls.read_text().splitlines() if line.startswith("-R")]
+    _run_entrypoint.commands = [line for line in cmds.read_text().splitlines() if line.strip()]
     return recursive, result.stdout
 
 
@@ -66,3 +71,31 @@ def test_falsy_value_keeps_default(tmp_path):
 def test_no_puid_pgid_no_recursive_chown(tmp_path):
     recursive, _ = _run_entrypoint(tmp_path, {})
     assert recursive == []
+
+
+def test_root_start_runs_python_through_gosu(tmp_path):
+    _run_entrypoint(tmp_path, {})
+    commands = _run_entrypoint.commands
+    assert any(c.startswith("gosu appuser python GUI/manage.py runserver") for c in commands)
+    assert not any(c.startswith("python ") for c in commands)
+
+
+def test_non_root_start_skips_privileged_steps(tmp_path):
+    _, stdout = _run_entrypoint(tmp_path, {"FAKE_EUID": "1000", "PUID": "1001", "PGID": "1001"})
+    commands = _run_entrypoint.commands
+    assert not any(c.split()[0] in {"gosu", "usermod", "groupmod", "chown"} for c in commands), commands
+    assert "python GUI/manage.py migrate --noinput" in commands
+    assert commands[-1] == "python GUI/manage.py runserver --noreload 0.0.0.0:8000"
+    assert "PUID/PGID are ignored without root" in stdout
+
+
+def test_telegram_non_root_start_skips_gosu(tmp_path):
+    script = ENTRYPOINT.with_name("telegram-entrypoint.sh")
+    _run_entrypoint(tmp_path, {"FAKE_EUID": "1000", "PUID": "1001"}, script=script)
+    assert _run_entrypoint.commands == ["python docker/telegram_bot/bot.py"]
+
+
+def test_telegram_root_start_uses_gosu(tmp_path):
+    script = ENTRYPOINT.with_name("telegram-entrypoint.sh")
+    _run_entrypoint(tmp_path, {}, script=script)
+    assert _run_entrypoint.commands[-1] == "gosu appuser python docker/telegram_bot/bot.py"

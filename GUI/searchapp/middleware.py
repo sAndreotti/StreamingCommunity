@@ -1,10 +1,27 @@
 # 01.11.26
 
-from django.http import JsonResponse
+from django.http import HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import redirect
 from django.utils.http import urlencode
 
 from . import security
+
+
+HEALTH_PATHS = ("/healthz", "/healthz/")
+
+
+class HealthCheckMiddleware:
+    """Answers /healthz before any other middleware: no login, no ALLOWED_HOSTS check (a kubelet probe sends the pod IP as Host)."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if request.path not in HEALTH_PATHS:
+            return self.get_response(request)
+        if request.method not in ("GET", "HEAD"):
+            return HttpResponseNotAllowed(["GET", "HEAD"])
+        return JsonResponse({"status": "ok"})
 
 
 class LoginRequiredMiddleware:

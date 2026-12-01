@@ -57,8 +57,9 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # Create required directories and set permissions
-# NOTE: the entrypoint runs as root first to handle PUID/PGID remapping,
-# so we do not switch to USER appuser here.
+# NOTE: no USER appuser here. Started as root (Docker/NAS default), the entrypoint applies PUID/PGID
+# and drops to appuser via gosu. Started non-root (Kubernetes runAsUser, `docker run --user 1000:1000`),
+# it skips the privileged steps and runs as that user. See the "Rootless / Kubernetes" docs section.
 RUN mkdir -p /app/Video /app/tmp /app/logs /app/data /app/.cache \
              /home/appuser/.config && \
     chown -R appuser:appuser /app /home/appuser && \
@@ -83,6 +84,10 @@ ENV PYTHONPATH=/app \
 
 EXPOSE 8000
 
-# The entrypoint handles PUID/PGID remapping, first-run Conf seeding,
-# and Django migrations, then execs the server as appuser via gosu.
+# /healthz needs no login and accepts any Host header (see searchapp.middleware.HealthCheckMiddleware).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || exit 1
+
+# The entrypoint handles PUID/PGID remapping (root only), first-run Conf seeding,
+# and Django migrations, then execs the server as appuser (via gosu when started as root).
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
