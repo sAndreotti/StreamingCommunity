@@ -109,6 +109,19 @@ def _replace_format_key(fmt_string: str, key: str, value) -> str:
     return pattern.sub(replacer, fmt_string)
 
 
+def find_tmdb_match(title: str, year, media_type: str) -> dict | None:
+    """The TMDB {"type", "id"} that %(tmdb_id) resolves to for this title/year (dub tags like "(ITA)" ignored), or None."""
+    if not title:
+        return None
+    slug = tmdb_client._slugify(_DUB_TAG_RE.sub("", title))
+    year_str = None
+    if year is not None:
+        y = str(year).split("-")[0].strip()
+        year_str = y if (y.isdigit() and len(y) == 4) else None
+    info = tmdb_client.get_type_and_id_by_slug_year(slug, year_str, media_type)
+    return info if info and info.get("id") else None
+
+
 def _resolve_tmdb_tokens(
     fmt: str, title: str, year, media_type: str, season_number: int = None, episode_number: int = None
 ) -> str:
@@ -117,15 +130,8 @@ def _resolve_tmdb_tokens(
         return fmt
 
     try:
-        lookup_title = _DUB_TAG_RE.sub("", title)
-        slug = tmdb_client._slugify(lookup_title)
-        year_str = None
-        if year is not None:
-            y = str(year).split("-")[0].strip()
-            year_str = y if (y.isdigit() and len(y) == 4) else None
-
-        info = tmdb_client.get_type_and_id_by_slug_year(slug, year_str, media_type)
-        if not info or not info.get("id"):
+        info = find_tmdb_match(title, year, media_type)
+        if not info:
             return fmt
 
         tmdb_id = info["id"]
@@ -189,6 +195,35 @@ def _resolve_tmdb_tokens(
         logger.warning(f"TMDB token resolution failed for '{title}': {e}")
 
     return fmt
+
+
+class TMDBMatchError(RuntimeError):
+    """The output format needs %(tmdb_id) but TMDB gave no match: stop instead of writing a '[tmdbid-]' folder."""
+
+
+def _require_tmdb_id(fmt: str, title: str, year, media_type: str) -> None:
+    """With [OUTPUT] require_tmdb_id = true, refuse a manual download whose %(tmdb_id) stayed unresolved.
+
+    A folder without the id (or with another title spelling) would sit next to the right one and duplicate
+    the files. Downloads driven by Sonarr/Radarr are never stopped: they write into the folder the ARR
+    chose (forced output path) and the ARR renames the file on import.
+    """
+    if "%(tmdb_id)" not in fmt:
+        return
+    if not config_manager.config.get_bool("OUTPUT", "require_tmdb_id", default=False):
+        return
+    from VibraVid.core.ui.tracker import context_tracker
+
+    if getattr(context_tracker, "output_path", None):
+        return
+    ok, reason = tmdb_client.check_connection()
+    cause = f"TMDB is not usable ({reason})" if not ok else "no TMDB result matches this title and year"
+    year_text = f" ({year})" if year else ""
+    check = f'python GUI/manage.py tmdb_check --{media_type} "{title}"' + (f" --year {year}" if year else "")
+    raise TMDBMatchError(
+        f"Stopped '{title}'{year_text} [{media_type}]: {cause}. The output format needs %(tmdb_id): "
+        f"check with `{check}`, or download it through Sonarr/Radarr."
+    )
 
 
 def _strip_unknown_tokens(fmt: str) -> str:
@@ -304,6 +339,7 @@ def map_movie_path(title_name: str, title_year: str = None) -> tuple:
 
     # TMDB-backed tokens (best-effort)
     map_movie_temp = _resolve_tmdb_tokens(map_movie_temp, title_name, title_year, "movie")
+    _require_tmdb_id(map_movie_temp, title_name, title_year, "movie")
 
     # Drop any token left unresolved (media tokens survive for _finalize)
     map_movie_temp = _strip_unknown_tokens(map_movie_temp)
@@ -445,6 +481,7 @@ def map_episode_path(
 
     # TMDB-backed tokens (best-effort)
     map_episode_temp = _resolve_tmdb_tokens(map_episode_temp, series_name, series_year, "tv", season_val, episode_val)
+    _require_tmdb_id(map_episode_temp, series_name, series_year, "tv")
 
     # Drop any token left unresolved (media tokens survive for _finalize)
     map_episode_temp = _strip_unknown_tokens(map_episode_temp)

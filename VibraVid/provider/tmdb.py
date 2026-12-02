@@ -62,6 +62,24 @@ class TMDBClient:
     def api_key(self) -> str | None:
         return self._api_key if self._api_key is not None else _configured_api_key()
 
+    def check_connection(self) -> tuple[bool, str]:
+        """One uncached call to /configuration: (True, msg) when TMDB answers and accepts the key, else (False, why)."""
+        key = self.api_key
+        if not key:
+            return False, "TMDB_API_KEY is not set"
+        client = self._session.get()
+        try:
+            response = client.get(f"{self.base_url}/configuration", params={"api_key": key})
+        except Exception as e:  # noqa: BLE001 - any transport error means unreachable
+            self._session.drop(client)
+            return False, f"TMDB unreachable: {type(e).__name__}: {str(e).replace(key, '***')}"
+        status = getattr(response, "status_code", None)
+        if status == 401:
+            return False, "TMDB rejected the API key (HTTP 401)"
+        if status != 200:
+            return False, f"TMDB answered HTTP {status}"
+        return True, "TMDB reachable, API key accepted"
+
     def _make_request(self, endpoint, params=None, retries=3):
         """Make a request to the given API endpoint with optional parameters."""
         if params is None:

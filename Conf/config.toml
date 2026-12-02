@@ -38,6 +38,13 @@ episode_format = "%(series_name)/S%(season:02d)/%(episode_name) S%(season:02d)E%
 song_format = "%(album)/%(track_number:02d). %(title)"
 # Tag to write into files
 tag_format = "[VibraVid]"
+# What a ":" in a title becomes in file/folder names ("" = removed, e.g. " - " for Jellyfin/Plex)
+colon_replacement = ""
+# true = accents and other non-ASCII letters are transliterated (è -> e); false = kept as they are
+ascii_filenames = true
+# true = a manual download whose format uses %(tmdb_id) stops when TMDB has no match, instead of
+# writing a "[tmdbid-]" folder (Sonarr/Radarr downloads are never stopped). Check: manage.py tmdb_check
+require_tmdb_id = false
 
 
 [DOWNLOAD]

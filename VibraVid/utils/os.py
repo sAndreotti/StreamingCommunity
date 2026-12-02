@@ -25,6 +25,32 @@ logger = logging.getLogger(__name__)
 
 _TRASH_SUFFIX = re.compile(r"\.trash-(\d+)-[0-9a-f]{8}$")
 _WIN_LONG_PATH = 246
+# %(...) placeholders (e.g. %(season:02d)) can still be in a path: their colon is not a title colon.
+_FORMAT_TOKEN = re.compile(r"(%\([^)]*\))")
+
+
+def _filename_options() -> tuple[str, bool]:
+    """[OUTPUT] colon_replacement ("" = drop the colon) and ascii_filenames (False = keep accents); defaults keep the old behaviour."""
+    try:
+        from VibraVid.utils import config_manager
+
+        colon = config_manager.config.get("OUTPUT", "colon_replacement", default="") or ""
+        ascii_only = config_manager.config.get_bool("OUTPUT", "ascii_filenames", default=True)
+    except Exception:  # noqa: BLE001 - config not loaded yet (early startup): old behaviour
+        return "", True
+    return str(colon), bool(ascii_only)
+
+
+def _replace_colons(text: str, replacement: str) -> str:
+    """'Frieren: Oltre' -> 'Frieren - Oltre' with replacement ' - '; %(...) tokens are left untouched."""
+    if not replacement or ":" not in text:
+        return text
+    parts = _FORMAT_TOKEN.split(text)
+    for i in range(0, len(parts), 2):  # even indexes are plain text, odd ones the tokens
+        if ":" in parts[i]:
+            replaced = re.sub(r"\s*:\s*", replacement, parts[i])
+            parts[i] = re.sub(r" {2,}", " ", replaced)
+    return "".join(parts)
 
 
 class OsManager:
@@ -52,7 +78,10 @@ class OsManager:
                 year_str = f" ({y})"
 
         # Decode and sanitize base filename
-        decoded = unidecode(filename)
+        colon, ascii_only = _filename_options()
+        decoded = _replace_colons(filename, colon)
+        if ascii_only:
+            decoded = unidecode(decoded)
         sanitized = sanitize_filename(decoded)
 
         # Split name and extension
@@ -77,7 +106,8 @@ class OsManager:
             return path
 
         # Decode unicode characters first (unidecode is safe on separators and drive letters — it only touches non-ASCII glyphs).
-        decoded = unidecode(path)
+        colon, ascii_only = _filename_options()
+        decoded = unidecode(path) if ascii_only else path
 
         if self.system == "windows":
             normalised = decoded.replace("/", "\\")
@@ -103,7 +133,8 @@ class OsManager:
             return "\\".join(self.get_sanitize_file(p) for p in parts)
 
         else:
-            sanitized = sanitize_filepath(decoded)
+            # Before sanitize_filepath, which would drop the colons (no drive letters to protect here).
+            sanitized = sanitize_filepath(_replace_colons(decoded, colon))
             is_absolute = sanitized.startswith("/")
             parts = sanitized.replace("\\", "/").split("/")
             sanitized_parts = [self.get_sanitize_file(part) for part in parts if part]

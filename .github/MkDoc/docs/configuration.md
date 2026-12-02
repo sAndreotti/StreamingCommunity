@@ -208,6 +208,20 @@ movie_format = "%(title_name) (%(title_year)) [%(tmdb_id)]/%(title_name) (%(titl
 episode_format = "%(series_name) [%(tmdb_id)]/S%(tmdb_season_number:02d) - %(tmdb_season_name)/%(episode_name) - %(tmdb_episode_title) S%(season:02d)E%(episode:02d) [%(tmdb_title)] [%(quality)]"
 ```
 
+### Jellyfin / Plex naming
+
+```toml
+colon_replacement = " - "     # "Frieren: Oltre" -> "Frieren - Oltre" (default "": the colon is removed)
+ascii_filenames = false       # keep accents: "Perché" stays "Perché" (default true: "Perche")
+require_tmdb_id = true        # stop a manual download when %(tmdb_id) finds no TMDB match (default false)
+movie_format = "%(title_name) (%(title_year)) [tmdbid-%(tmdb_id)]/%(title_name) (%(title_year)) [tmdbid-%(tmdb_id)]"
+episode_format = "%(series_name) (%(series_year)) [tmdbid-%(tmdb_id)]/Season %(season:02d)/%(series_name) S%(season:02d)E%(episode:02d)"
+```
+
+- **`require_tmdb_id`**: without it, a title TMDB does not match (often an anime "part" with its own title and year on the site) gets a `[tmdbid-]` folder next to the right one, duplicating the files. With it the download stops with the reason. Downloads started by Sonarr/Radarr are never stopped: they go to the folder the ARR picked and the ARR renames them on import.
+- **Check TMDB** before downloading: `python GUI/manage.py tmdb_check` tests the key and the connection; `python GUI/manage.py tmdb_check --tv "Title" --year 2013` (or `--movie`) shows the TMDB id, title and folder the same lookup would use. Docker: `docker exec vibravid python GUI/manage.py tmdb_check ...`.
+- Season/episode numbers are still the site's: a "Part 2" that restarts from episode 1 on the site is not renumbered to TMDB's season.
+
 ## DOWNLOAD
 
 ```toml
