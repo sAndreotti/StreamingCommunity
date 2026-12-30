@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from VibraVid.utils import config_manager
-from VibraVid.utils.media import anime_id_map
+from VibraVid.utils.media import anime_id_map, anime_naming
 
 from .clients.radarr_client import RadarrClient
 from .clients.sonarr_client import SonarrClient
@@ -40,6 +40,7 @@ class ArrDownloaderService:
         self._provider_season_order: dict[tuple, list[str]] = {}
         self._tmdb_season_names_cache: dict[tuple, dict[int, str]] = {}
         self._air_date_tmdb_cache: dict[tuple, int | None] = {}
+        self._animeunity_ids_cache: dict[str, tuple] = {}
         self._sonarr_rename_checked = False
         self._radarr_rename_checked = False
 
@@ -120,49 +121,68 @@ class ArrDownloaderService:
                 display_title = f"{titles[0]} - S{season_num} E{ep_num}"
                 logger.info(f"🔎 Searching '{display_title}' via {provider or 'configured fallback order'}")
 
-                item_payload, provider, matched_title = self._search_with_fallback_titles(
-                    titles,
-                    provider,
-                    year_range=year_range,
-                    expected_year=year,
-                    tmdb_id=tmdb_id,
-                    media_type="tv",
-                    season_number=season_num,
-                    episode_number=ep_num,
-                    imdb_id=serie.get("imdbId") or serie.get("imdb_id"),
-                    tvdb_id=serie.get("tvdbId") or serie.get("tvdb_id"),
-                )
-                if not item_payload:
-                    logger.error(f"✖️ Could not find '{title}' using candidates: {titles}")
-                    self.last_error = "search_no_results"
-                    continue
-                logger.info(f"⏳ Downloading '{display_title}' via {provider} (matched '{matched_title}')")
+                # A provider can match the series and still lack the season: then the next one gets its turn.
+                absolute_number = self._absolute_episode_number(episode)
+                lacking: set[str] = set()
+                item_payload = None
+                while True:
+                    item_payload, provider, matched_title = self._search_with_fallback_titles(
+                        titles,
+                        provider,
+                        skip_providers=lacking,
+                        year_range=year_range,
+                        expected_year=year,
+                        tmdb_id=tmdb_id,
+                        media_type="tv",
+                        season_number=season_num,
+                        episode_number=ep_num,
+                        absolute_number=absolute_number,
+                        imdb_id=serie.get("imdbId") or serie.get("imdb_id"),
+                        tvdb_id=serie.get("tvdbId") or serie.get("tvdb_id"),
+                    )
+                    if not item_payload:
+                        break
 
-                # Anime seasons split across several provider entries ("Part 1",
-                # "Part 2", ...) need the absolute Sonarr episode number translated
-                # into that entry's own local numbering (see _disambiguate_split_cour).
-                provider_episode = item_payload.pop("_provider_local_episode", None)
-                provider_season, mapped_episode, mapped = season_num, ep_num, False
-                if not mapped and provider_episode is None:
+                    # Anime seasons split across several provider entries, or listed as one absolute-numbered
+                    # title, need Sonarr's episode translated (see _locate_anime_episode, _disambiguate_split_cour).
+                    provider_episode = item_payload.pop("_provider_local_episode", None)
+                    file_numbering = item_payload.pop("_provider_file_numbering", None) or (season_num, ep_num)
+                    provider_season, mapped_episode, mapped = season_num, ep_num, False
+                    if provider_episode is not None:
+                        provider_season = file_numbering[0]
+                        mapped = file_numbering != (season_num, ep_num)
+                        break
+
                     # No explicit mapping: only when the provider has no such season at all,
                     # look the episode up by its TMDB title in the provider's other seasons.
                     auto = self._auto_map_by_episode_names(provider, item_payload, tmdb_id, season_num, ep_num)
                     if auto:
-                        provider_season, mapped_episode = auto
+                        provider_season, mapped_episode = file_numbering = auto
                         mapped = True
-                    elif self._provider_lacks_season(provider, item_payload, season_num):
-                        # Providers silently fall back to another season when the requested one
-                        # does not exist: importing that file would attach the wrong episode.
-                        logger.error(
-                            f"✖️ '{provider}' has no season {season_num} of '{title}' "
-                            f"and no match by episode titles: skipping S{season_num}E{ep_num}"
-                        )
-                        self.last_error = "season_not_available"
-                        continue
+                        break
+                    if not self._provider_lacks_season(provider, item_payload, season_num):
+                        break
+
+                    # Providers silently fall back to another season when the requested one
+                    # does not exist: importing that file would attach the wrong episode.
+                    logger.warning(
+                        f"'{provider}' has no season {season_num} of '{title}' "
+                        f"and no match by episode titles: trying the next provider for S{season_num}E{ep_num}"
+                    )
+                    item_payload = None
+                    if provider in lacking:
+                        break
+                    lacking.add(provider)
+
+                if not item_payload:
+                    self.last_error = "season_not_available" if lacking else "search_no_results"
+                    logger.error(f"✖️ Could not find S{season_num}E{ep_num} of '{title}' using candidates: {titles} ({self.last_error})")
+                    continue
+                logger.info(f"⏳ Downloading '{display_title}' via {provider} (matched '{matched_title}')")
 
                 download_episode = provider_episode if provider_episode is not None else mapped_episode
                 if provider_episode is not None:
-                    logger.info(f"[S{season_num}E{ep_num}] split-cour: downloading as local episode {provider_episode}")
+                    logger.info(f"[S{season_num}E{ep_num}] downloading as episode {provider_episode} of '{item_payload.get('name')}'")
                 
                 if mapped:
                     logger.info(f"[auto_map] Sonarr S{season_num}E{ep_num} -> provider '{provider}' S{provider_season}E{download_episode}")
@@ -229,7 +249,7 @@ class ArrDownloaderService:
                             self._renumber_downloaded_files(
                                 download_folder,
                                 download_started,
-                                (provider_season, download_episode),
+                                file_numbering,
                                 (season_num, ep_num),
                             )
                         )
@@ -726,6 +746,16 @@ class ArrDownloaderService:
         
         return match
 
+    def _absolute_episode_number(self, episode: dict) -> int | None:
+        """Sonarr's absolute number of an episode; webhook items do not carry it, so Sonarr is asked."""
+        number = episode.get("absoluteEpisodeNumber")
+        if number is None:
+            try:
+                number = self.sonarr.get_episode(episode["id"]).get("absoluteEpisodeNumber")
+            except Exception as exc:
+                logger.debug(f"[anime_map] Absolute number of episode {episode.get('id')} unavailable: {exc}")
+        return int(number) if number else None
+
     @staticmethod
     def _renumber_downloaded_files(
         folder: str, since: float, provider_numbering: tuple[int, int], sonarr_numbering: tuple[int, int]
@@ -999,11 +1029,10 @@ class ArrDownloaderService:
 
     @classmethod
     def _titles_plausible(cls, title: str, result_name: str) -> bool:
-        """`_titles_are_compatible`, plus exact equality for titles without any word over 3 letters."""
-        normalized = cls._normalize_title(title)
-        return bool(normalized) and (
-            normalized == cls._normalize_title(result_name) or cls._titles_are_compatible(title, result_name)
-        )
+        """The same title, or one carrying every word over 3 letters of ``title``: "Dragon Ball" is not "Dragon Ball Super"."""
+        normalized, result = cls._normalize_title(title), cls._normalize_title(result_name)
+        words = {word for word in normalized.split() if len(word) > 3}
+        return bool(normalized) and (normalized == result or (bool(words) and words <= set(result.split())))
 
     @staticmethod
     def _normalize_title(title: str) -> str:
@@ -1105,16 +1134,17 @@ class ArrDownloaderService:
         self,
         titles: list[str],
         primary_provider: str,
+        skip_providers: frozenset[str] | set[str] = frozenset(),
         **kwargs,
     ) -> tuple[dict[str, Any] | None, str, str]:
-        """Try title candidates inside each provider, preserving provider order.
+        """Try title candidates inside each provider, preserving provider order and leaving out ``skip_providers``.
 
         Returns the accepted payload, provider, and title that produced the
         match. If every candidate fails, payload is None and the returned title
         is the first candidate for logging/path fallback purposes.
         """
         candidates = self._unique_titles(titles)
-        providers = self._provider_order(primary_provider)
+        providers = [p for p in self._provider_order(primary_provider) if p not in skip_providers]
         logger.info(f"[title_fallback] Provider order: {providers}; title candidates: {candidates}")
 
         for provider_index, provider in enumerate(providers):
@@ -1161,6 +1191,96 @@ class ArrDownloaderService:
         matched = candidates[resolved["candidate_index"]]
         return [matched], resolved["local_episode"]
 
+    @staticmethod
+    def _anime_episode_numbers(api: Any, result: Any) -> list[str]:
+        """Episode numbers of an AnimeUnity/AnimeWorld title as the site prints them, in list order."""
+        if not api.get_series_metadata(result):  # also fills the scraper cache
+            return []
+        scraper = api.get_cached_scraper(result)
+        cached = getattr(scraper, "episodes_cache", None)
+        if cached:
+            return [str(episode.get("number")) for episode in cached]
+        return [str(episode.number) for episode in scraper.get_episodes()] if hasattr(scraper, "get_episodes") else []
+
+    def _anime_record(self, api: Any, provider: str, result: Any) -> dict | None:
+        """Crosswalk record of a provider title; the sites link the MAL/AniList ids only on the detail page."""
+        raw = result.raw_data if isinstance(getattr(result, "raw_data", None), dict) else {}
+        mal_id, anilist_id = raw.get("mal_id"), raw.get("anilist_id")
+        if not (mal_id or anilist_id):
+            if provider == "animeworld" and getattr(result, "url", None):
+                mal_id, anilist_id = api._fetch_external_ids(result.url)
+            elif provider == "animeunity" and getattr(result, "id", None) and getattr(result, "slug", None):
+                from VibraVid.services.animeunity.scrapper import ScrapeSerieAnime
+
+                ids = self._animeunity_ids_cache.get(str(result.id), (None, None))
+                if not any(ids):
+                    scraper = ScrapeSerieAnime(api.base_url)
+                    scraper.setup(None, result.id, result.slug)
+                    ids = scraper.get_external_ids()
+                    if any(ids):  # a failed page stays retryable
+                        self._animeunity_ids_cache[str(result.id)] = ids
+                mal_id, anilist_id = ids
+            raw["mal_id"], raw["anilist_id"] = mal_id, anilist_id  # the TMDB check and the downloader reuse them
+        return anime_id_map.lookup(mal_id=mal_id, anilist_id=anilist_id) if (mal_id or anilist_id) else None
+
+    def _locate_anime_episode(
+        self, api: Any, provider: str, candidates: list, title: str, tmdb_id: str,
+        season: int, episode: int, absolute: int | None,
+    ) -> tuple[tuple[Any, int, tuple[int, int]] | None, list]:
+        """Find the provider title holding Sonarr's S``season``E``episode``, whatever numbering the provider uses.
+
+        The crosswalk tells the season (and episode offset) of each title. A title without a season, or the first
+        season of a show the provider never splits, is numbered from 1 to the end: there Sonarr's absolute number
+        applies. Either way the episode must be in the title's own list.
+
+        Returns ``((title, episode to select, (season, episode) in the file name) or None, titles the crosswalk
+        cannot place)``.
+        """
+        show_title = self._normalize_title(title)
+        options, unplaced = [], []
+        for order, result in enumerate(candidates):
+            own_title = self._normalize_title(anime_naming.strip_language_suffix(result.name or ""))
+            if self._result_media_type(result) != "tv":
+                unplaced.append(result)
+                continue
+            record = self._anime_record(api, provider, result) or {}
+            if self._normalize_tmdb_id((record.get("themoviedb_id") or {}).get("tv")) != tmdb_id:
+                unplaced.append(result)
+                continue
+
+            def placement(source: str, record: dict = record) -> tuple[int | None, int]:
+                values = [(record.get(field) or {}).get(source) for field in ("season", "episode_offset")]
+                number, offset = (value if isinstance(value, int) and value >= 0 else None for value in values)
+                return number, offset or 0
+
+            tmdb_season, tmdb_offset = placement("tmdb")
+            entry_season, offset = placement("tvdb")  # Sonarr's own numbering
+            if entry_season is None:
+                entry_season, offset = tmdb_season, tmdb_offset
+            in_file = (tmdb_season or 1, tmdb_offset)  # how the downloader names the episodes of this title
+
+            if entry_season == season:
+                if episode > offset:
+                    options.append((0, -offset, order, result, episode - offset, in_file))
+            elif entry_season in (None, 1) and not offset and own_title == show_title:
+                if absolute:
+                    options.append((1, 0, order, result, absolute, in_file))
+            elif entry_season is None:
+                unplaced.append(result)
+
+        for _, neg_offset, _, result, number, (file_season, file_offset) in sorted(options, key=lambda o: o[:3]):
+            if season == 1 and not neg_offset:
+                break  # plain first season: nothing to translate
+            numbers = self._anime_episode_numbers(api, result)
+            position = next((i for i, own in enumerate(numbers, 1) if own.split("-")[0] == str(number)), None)
+            # AnimeWorld selects by position in its list, AnimeUnity by episode number
+            selected = position if provider == "animeworld" else number
+            if position is None:
+                logger.info(f"[anime_map] '{result.name}' on '{provider}' has no episode {number}")
+                continue
+            return (result, selected, (file_season, selected + file_offset)), unplaced
+        return None, unplaced
+
     def _search_and_build_payload(
         self,
         title: str,
@@ -1172,6 +1292,7 @@ class ArrDownloaderService:
         media_type: str = "tv",
         season_number: int | None = None,
         episode_number: int | None = None,
+        absolute_number: int | None = None,
         imdb_id: str | None = None,
         tvdb_id: str | None = None,
     ) -> dict[str, Any] | None:
@@ -1236,6 +1357,7 @@ class ArrDownloaderService:
 
             best = None
             split_cour_local_episode = None
+            file_numbering = None
             if strict_tmdb:
                 if not expected_tmdb_str:
                     logger.error(
@@ -1251,7 +1373,23 @@ class ArrDownloaderService:
                         season_int = int(season_number)
                     except (TypeError, ValueError):
                         season_int = 0
-                    if season_int > 1:
+
+                    located = None
+                    if season_int > 0 and episode_number:
+                        ordered = strict_candidates
+                        if _prefer_ita:
+                            ordered = sorted(ordered, key=lambda r: "(ITA)" not in (r.name or "").upper())
+                        located, unplaced = self._locate_anime_episode(
+                            api, provider, ordered, title, expected_tmdb_str, season_int, int(episode_number), absolute_number
+                        )
+                        if located:
+                            result, split_cour_local_episode, file_numbering = located
+                            strict_candidates = [result]
+                            logger.info(f"[anime_map] S{season_int}E{episode_number} (absolute {absolute_number}) -> '{result.name}' episode {split_cour_local_episode} on '{provider}'")
+                        elif season_int > 1:
+                            strict_candidates = unplaced  # the others are known not to hold this episode
+
+                    if season_int > 1 and not located:
                         expected_season_title = self._normalize_title(f"{title} {season_int}")
                         strict_candidates = [
                             r
@@ -1274,7 +1412,7 @@ class ArrDownloaderService:
                 if _prefer_ita:
                     strict_candidates.sort(key=lambda r: "(ITA)" not in (r.name or "").upper())
 
-                if season_int > 1:
+                if season_int > 1 and file_numbering is None:
                     strict_candidates, split_cour_local_episode = self._disambiguate_split_cour(
                         provider, strict_candidates, season_int, episode_number
                     )
@@ -1490,6 +1628,7 @@ class ArrDownloaderService:
                 # combined TMDB season; the caller must download this local
                 # episode number, not the absolute one it requested.
                 payload["_provider_local_episode"] = split_cour_local_episode
+                payload["_provider_file_numbering"] = file_numbering
             
             if strict_tmdb:
                 canonical_type = "movie" if media_type == "movie" else "tv"
