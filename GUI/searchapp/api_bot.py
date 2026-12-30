@@ -10,6 +10,7 @@ from functools import wraps
 from pathlib import Path
 
 from django.conf import settings
+from django.db.models import OuterRef, Q, Subquery
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -20,6 +21,7 @@ from VibraVid.utils import config_manager
 
 from . import _download_infra as _dl
 from ._download_infra import scheduled_downloads, scheduled_downloads_lock
+from .models import ArrMediaRequest, ArrWebhookEvent
 from .views import (
     _media_item_to_display_dict,
     _resolve_global_sites,
@@ -31,7 +33,7 @@ log = logging.getLogger("searchapp.api_bot")
 BOT_TOKEN_HEADER = "X-VibraVid-Token"
 __all__ = [
     'bot_search', 'bot_seasons', 'bot_download', 'bot_sites', 'bot_cancel',
-    'bot_status', 'bot_logs',
+    'bot_status', 'bot_logs', 'bot_requests',
 ]
 
 
@@ -360,3 +362,61 @@ def bot_logs(request: HttpRequest) -> JsonResponse:
         collected = [ln for ln in collected if any(k in ln for k in keys)]
 
     return JsonResponse({"file": used, "lines": collected[-lines:]})
+
+
+_REQUEST_FIELDS = (
+    "id", "title", "content_type", "arr_source", "arr_id", "tmdb_id", "tvdb_id", "imdb_id", "season_number",
+    "episode_number", "year", "provider", "status", "sync_source", "created_at", "updated_at", "last_synced_at",
+    "last_webhook_at",
+)
+
+
+@csrf_exempt
+@require_bot_secret
+@require_http_methods(["GET"])
+def bot_requests(request: HttpRequest) -> JsonResponse:
+    """Requests synced from Sonarr/Radarr, most recently updated first (read-only).
+    Query (all optional): title=<substring>, status=<ArrMediaRequest.Status>, source=sonarr|radarr,
+    tmdb_id=<id>, tvdb_id=<id>, limit=<1..200> (default 50).
+    -> {"count": <filtered total>, "items": [{..., "last_error": "..." | null}]}"""
+    params = {name: (request.GET.get(name) or "").strip() for name in ("title", "status", "source", "tmdb_id", "tvdb_id")}
+    for name, allowed in (("status", ArrMediaRequest.Status.values), ("source", ["sonarr", "radarr"])):
+        params[name] = params[name].lower()
+        if params[name] and params[name] not in allowed:
+            return JsonResponse({"error": f"invalid {name}: use one of {', '.join(allowed)}"}, status=400)
+
+    try:
+        limit = int(request.GET.get("limit") or 50)
+    except ValueError:
+        limit = 50
+    limit = max(1, min(limit, 200))
+
+    lookups = {"title": "title__icontains", "source": "arr_source"}
+    matches = ArrMediaRequest.objects.filter(**{lookups.get(name, name): value for name, value in params.items() if value})
+
+    # last_error: ArrWebhookEvent has no foreign key to ArrMediaRequest, so the link goes through the external ids.
+    # - Radarr: a request is a whole movie, so the movie id (Radarr events) or its TMDB id (Seerr events) names exactly one title.
+    # - Sonarr: a request is one episode but an event only stores the series id, so its error could belong to any
+    #   other episode of the series: ambiguous, hence always null.
+    # Test notifications and Seerr events skipped in favour of the native webhook were never attempted: they don't count.
+    movie_events = (
+        ArrWebhookEvent.objects.filter(
+            Q(source="radarr", arr_item_id=OuterRef("arr_id"))
+            | Q(source="seerr", media_type="movie", tmdb_id=OuterRef("tmdb_id")),
+            ignored_by_priority=False,
+        )
+        .exclude(event_type="TEST")
+        .order_by("-received_at", "-id")
+    )
+    rows = (
+        matches.annotate(movie_error=Subquery(movie_events.values("error")[:1]))
+        .order_by("-updated_at", "-id")
+        .values(*_REQUEST_FIELDS, "movie_error")[:limit]
+    )
+
+    items = []
+    for row in rows:
+        error = row.pop("movie_error")
+        row["last_error"] = (error or None) if row["arr_source"] == "radarr" else None
+        items.append(row)  # JsonResponse writes the datetimes in ISO 8601
+    return JsonResponse({"count": matches.count(), "items": items})

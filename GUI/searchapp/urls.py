@@ -81,6 +81,7 @@ urlpatterns = [
     path("api/bot/cancel/", api_bot.bot_cancel, name="bot_cancel"),
     path("api/bot/status/", api_bot.bot_status, name="bot_status"),
     path("api/bot/logs/", api_bot.bot_logs, name="bot_logs"),
+    path("api/bot/requests/", api_bot.bot_requests, name="bot_requests"),
 
     # Remote server mode (resolve on the server, download on the client — see api_remote.py)
     path("api/remote/health/", api_remote.remote_health, name="remote_health"),
