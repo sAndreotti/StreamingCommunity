@@ -74,6 +74,7 @@ Open `http://<host>:8000`. For Docker/NAS use the [Docker](docker.md) and [NAS](
 | `POST api/bot/status/` | Progress of a download |
 | `POST api/bot/cancel/` | Stop a download |
 | `POST api/bot/logs/` | Recent log lines |
+| `GET api/bot/requests/` | Requests synced from Sonarr/Radarr, newest update first. Optional filters: `title` (substring), `status`, `source` (`sonarr`/`radarr`), `tmdb_id`, `tvdb_id`; `limit` (default 50, max 200) -> `{"count": <filtered total>, "items": [...]}`. `last_error` is filled for movies only |
 
 Set `VIBRAVID_BOT_SECRET` to require a matching `X-VibraVid-Token` header. Without it these endpoints are unauthenticated: set it before exposing the GUI beyond your LAN.
 
