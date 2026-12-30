@@ -32,7 +32,9 @@ jobs:
                   git fetch --tags upstream main
                   RELEASE=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)
                   PATCH=$(git rev-parse --short=12 HEAD)
-                  git rebase --onto "$RELEASE" upstream/main
+                  # Keep fixes cherry-picked from upstream main that no release has yet: rebase skips them by
+                  # default. Once a release includes one, it becomes empty and is dropped.
+                  git rebase --reapply-cherry-picks --onto "$RELEASE" upstream/main
                   IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vibravid"
                   {
                       echo "TAG=$IMAGE:${RELEASE}-k8s"
